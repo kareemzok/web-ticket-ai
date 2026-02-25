@@ -3,8 +3,17 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Core\Env;
+
 final class TicketAiService
 {
+    private OpenAiTicketAnalyzer $openAiAnalyzer;
+
+    public function __construct(?OpenAiTicketAnalyzer $openAiAnalyzer = null)
+    {
+        $this->openAiAnalyzer = $openAiAnalyzer ?? new OpenAiTicketAnalyzer();
+    }
+
     /**
      * @param array<string, string> $input
      * @return array<string, mixed>
@@ -18,26 +27,63 @@ final class TicketAiService
 
         $text = trim($subject . "\n" . $description);
 
-        $category = $this->detectCategory($text);
-        $severity = $this->detectSeverity($text, $category);
-        $routingTeam = $this->routeTeam($category);
-
-        $extractedFields = $this->extractFields($text, [
+        $contextFields = [
             'requester_name' => $requesterName,
             'requester_email' => $requesterEmail,
-        ]);
+        ];
 
-        $requiredFields = $this->requiredFieldsForCategory($category);
-        $missingFields = $this->missingFields($requiredFields, $extractedFields);
-        $qualityScore = $this->scoreQuality($description, $missingFields);
+        $heuristicFields = $this->extractFields($text, $contextFields);
 
-        $responseDraft = $this->buildResponseDraft(
-            $requesterName,
-            $category,
-            $severity,
-            $routingTeam,
-            $missingFields
-        );
+        $openAiAnalysis = null;
+        if ($this->shouldUseOpenAi()) {
+            $openAiAnalysis = $this->openAiAnalyzer->analyze($input);
+        }
+
+        if (is_array($openAiAnalysis)) {
+            $category = $this->normalizeCategory($openAiAnalysis['category'] ?? null, $text);
+            $severity = $this->normalizeSeverity($openAiAnalysis['severity'] ?? null, $text, $category);
+            $routingTeam = $this->routeTeam($category);
+
+            $aiFields = $this->normalizeExtractedFields($openAiAnalysis['extracted_fields'] ?? null);
+            $extractedFields = array_merge($heuristicFields, $aiFields);
+
+            $requiredFields = $this->requiredFieldsForCategory($category);
+            $missingFields = $this->normalizeMissingFields(
+                $openAiAnalysis['missing_fields'] ?? null,
+                $requiredFields,
+                $extractedFields
+            );
+
+            $qualityScore = $this->normalizeQualityScore(
+                $openAiAnalysis['quality_score'] ?? null,
+                $description,
+                $missingFields
+            );
+
+            $responseDraft = $this->normalizeSuggestedResponse(
+                $openAiAnalysis['suggested_response'] ?? null,
+                $requesterName,
+                $category,
+                $severity,
+                $routingTeam,
+                $missingFields
+            );
+        } else {
+            $category = $this->detectCategory($text);
+            $severity = $this->detectSeverity($text, $category);
+            $routingTeam = $this->routeTeam($category);
+            $extractedFields = $heuristicFields;
+            $requiredFields = $this->requiredFieldsForCategory($category);
+            $missingFields = $this->missingFields($requiredFields, $extractedFields);
+            $qualityScore = $this->scoreQuality($description, $missingFields);
+            $responseDraft = $this->buildResponseDraft(
+                $requesterName,
+                $category,
+                $severity,
+                $routingTeam,
+                $missingFields
+            );
+        }
 
         return [
             'category' => $category,
@@ -48,6 +94,153 @@ final class TicketAiService
             'quality_score' => $qualityScore,
             'suggested_response' => $responseDraft,
         ];
+    }
+
+    private function shouldUseOpenAi(): bool
+    {
+        if (!Env::getBool('OPENAI_TICKET_ENABLED', false)) {
+            return false;
+        }
+
+        return trim((string) Env::get('OPENAI_API_KEY', '')) !== '';
+    }
+
+    private function normalizeCategory(mixed $value, string $fallbackText): string
+    {
+        if (is_string($value)) {
+            $normalized = trim($value);
+            $allowed = [
+                'Billing',
+                'Access',
+                'Bug',
+                'Feature Request',
+                'Infrastructure',
+                'Security',
+                'Account',
+                'Other',
+            ];
+            foreach ($allowed as $item) {
+                if (strcasecmp($normalized, $item) === 0) {
+                    return $item;
+                }
+            }
+        }
+
+        return $this->detectCategory($fallbackText);
+    }
+
+    private function normalizeSeverity(mixed $value, string $fallbackText, string $category): string
+    {
+        if (is_string($value)) {
+            $normalized = trim($value);
+            $allowed = ['Critical', 'High', 'Medium', 'Low'];
+            foreach ($allowed as $item) {
+                if (strcasecmp($normalized, $item) === 0) {
+                    return $item;
+                }
+            }
+        }
+
+        return $this->detectSeverity($fallbackText, $category);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function normalizeExtractedFields(mixed $value): array
+    {
+        if (!is_array($value)) {
+            return [];
+        }
+
+        $normalized = [];
+        foreach ($value as $key => $fieldValue) {
+            if (!is_string($key)) {
+                continue;
+            }
+
+            $fieldKey = trim($key);
+            if ($fieldKey === '') {
+                continue;
+            }
+
+            if (is_scalar($fieldValue) || (is_object($fieldValue) && method_exists($fieldValue, '__toString'))) {
+                $stringValue = trim((string) $fieldValue);
+                if ($stringValue !== '') {
+                    $normalized[$fieldKey] = $stringValue;
+                }
+            }
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * @param array<int, string> $requiredFields
+     * @param array<string, string> $extractedFields
+     * @return array<int, string>
+     */
+    private function normalizeMissingFields(mixed $value, array $requiredFields, array $extractedFields): array
+    {
+        $actualMissing = $this->missingFields($requiredFields, $extractedFields);
+        if (!is_array($value)) {
+            return $actualMissing;
+        }
+
+        $allowed = array_fill_keys($actualMissing, true);
+        $normalized = [];
+
+        foreach ($value as $item) {
+            if (!is_string($item)) {
+                continue;
+            }
+
+            $fieldName = trim($item);
+            if ($fieldName === '' || !isset($allowed[$fieldName])) {
+                continue;
+            }
+
+            if (!in_array($fieldName, $normalized, true)) {
+                $normalized[] = $fieldName;
+            }
+        }
+
+        if (count($normalized) === 0 && count($actualMissing) > 0) {
+            return $actualMissing;
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * @param array<int, string> $missingFields
+     */
+    private function normalizeQualityScore(mixed $value, string $description, array $missingFields): int
+    {
+        if (is_int($value) || is_float($value) || (is_string($value) && is_numeric($value))) {
+            $score = (int) round((float) $value);
+            return max(0, min(100, $score));
+        }
+
+        return $this->scoreQuality($description, $missingFields);
+    }
+
+    /**
+     * @param array<int, string> $missingFields
+     */
+    private function normalizeSuggestedResponse(
+        mixed $value,
+        string $requesterName,
+        string $category,
+        string $severity,
+        string $routingTeam,
+        array $missingFields
+    ): string {
+        if (is_string($value) && trim($value) !== '') {
+            return trim($value);
+        }
+
+        return $this->buildResponseDraft($requesterName, $category, $severity, $routingTeam, $missingFields);
     }
 
     private function detectCategory(string $text): string

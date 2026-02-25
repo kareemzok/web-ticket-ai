@@ -37,7 +37,7 @@ final class TicketController
         }
 
         $ticket = $this->workflowService->process($payload);
-        Flash::set('success', 'Ticket #' . $ticket['id'] . ' was processed with AI workflow and routed.');
+        Flash::set('success', 'Ticket #' . $ticket['id'] . ' was processed and routed.');
         $this->redirect('/tickets/' . $ticket['id']);
     }
 
@@ -72,4 +72,3 @@ final class TicketController
         exit;
     }
 }
-
